@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/rand"
+	"os"
 	"openpak/wfc-common/common"
 	"openpak/wfc-common/database"
 	"openpak/wfc-common/logging"
@@ -58,11 +59,33 @@ func generateProof(gpcmChallenge, nasChallenge, authToken, clientChallenge strin
 	return generateResponse(clientChallenge, nasChallenge, authToken, gpcmChallenge)
 }
 
-var msPublicKey = []byte{
-	0x00,
-	0x00,
-	0x00,
-	0x00,
+func loadMSPublicKey() []byte {
+	if raw := strings.TrimSpace(os.Getenv("WFC_MS_PUBLIC_KEY")); raw != "" {
+		if b, err := hex.DecodeString(strings.Join(strings.Fields(raw), "")); err == nil {
+			return b
+		}
+	}
+	path := strings.TrimSpace(os.Getenv("WFC_MS_PUBLIC_KEY_FILE"))
+	if path == "" {
+		path = "/etc/openpak/wfc-ms-pubkey.hex"
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	text := strings.TrimSpace(string(b))
+	for _, ln := range strings.Split(text, "\n") {
+		ln = strings.TrimSpace(ln)
+		if strings.HasPrefix(ln, "WFC_MS_PUBLIC_KEY=") {
+			text = strings.TrimSpace(strings.TrimPrefix(ln, "WFC_MS_PUBLIC_KEY="))
+			break
+		}
+	}
+	out, err := hex.DecodeString(strings.Join(strings.Fields(text), ""))
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 var commonDeviceIds = []uint32{
@@ -142,7 +165,7 @@ func verifySignature(moduleName string, authToken string, signature string) (def
 	ngCertBlob = append(ngCertBlob, make([]byte, 0x3C)...)
 	ngCertBlobHash := sha1.Sum(ngCertBlob)
 
-	if !verifyECDSA(msPublicKey, msSignature, ngCertBlobHash[:]) {
+	if !verifyECDSA(loadMSPublicKey(), msSignature, ngCertBlobHash[:]) {
 		logging.Error(moduleName, "NG cert verify failed")
 		return
 	}
