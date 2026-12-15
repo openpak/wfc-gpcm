@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"openpak/wfc-common/common"
 	"openpak/wfc-common/logging"
 	qr2 "openpak/wfc-common/qr2client"
@@ -12,6 +13,26 @@ import (
 
 	"github.com/logrusorgru/aurora/v3"
 )
+
+var (
+	getSearchIDFn               = qr2.GetSearchID
+	checkGPReservationAllowedFn = qr2.CheckGPReservationAllowed
+	processGPResvOKFn           = qr2.ProcessGPResvOK
+	processGPTellAddrFn         = qr2.ProcessGPTellAddr
+	isGroupHostFn               = qr2.IsGroupHost
+	kickPlayerFn                = kickPlayer
+	sendMessageToSessionFn      = sendMessageToSession
+)
+
+func hostOnly(addr string) string {
+	if addr == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return strings.Trim(addr, "[]")
+}
 
 const (
 	resvDenyVer3  = "GPCM3vMAT\x0316"
@@ -162,13 +183,6 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 		return
 	}
 
-	switch cmd {
-	case common.MatchReservation:
-		g.QR2IP = uint64(msgMatchData.Reservation.PublicIP) | (uint64(msgMatchData.Reservation.PublicPort) << 32)
-	case common.MatchResvOK:
-		g.QR2IP = uint64(msgMatchData.ResvOK.PublicIP) | (uint64(msgMatchData.ResvOK.PublicPort) << 32)
-	}
-
 	mutex.Lock()
 	defer mutex.Unlock()
 
@@ -192,12 +206,39 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 		return
 	}
 
-	sameAddress := strings.Split(g.RemoteAddr, ":")[0] == strings.Split(toSession.RemoteAddr, ":")[0]
+	// Only accept client-supplied QR2 PublicIP/PublicPort when PublicIP matches
+	// the caller's actual observed remote IP and the destination session is valid.
+	remoteIP, _ := common.IPFormatToInt(g.RemoteAddr)
+	switch cmd {
+	case common.MatchReservation:
+		if msgMatchData.Reservation != nil && msgMatchData.Reservation.HasPublicIP {
+			if remoteIP == 0 || msgMatchData.Reservation.PublicIP != uint32(remoteIP) || msgMatchData.Reservation.PublicPort == 0 {
+				logging.Error(g.ModuleName, "RESERVATION: Client PublicIP does not match remote address")
+				g.replyError(ErrMessage)
+				return
+			}
+			g.QR2IP = uint64(msgMatchData.Reservation.PublicIP) | (uint64(msgMatchData.Reservation.PublicPort) << 32)
+		}
+	case common.MatchResvOK:
+		if toSession.ReservationPID != g.User.ProfileId || toSession.Reservation.Reservation == nil {
+			logging.Error(g.ModuleName, "Destination", aurora.Cyan(toProfileId), "has no reservation with the sender")
+			g.replyError(ErrMessage)
+			return
+		}
+		if msgMatchData.ResvOK == nil || remoteIP == 0 || msgMatchData.ResvOK.PublicIP != uint32(remoteIP) || msgMatchData.ResvOK.PublicPort == 0 {
+			logging.Error(g.ModuleName, "RESV_OK: Client PublicIP does not match remote address")
+			g.replyError(ErrMessage)
+			return
+		}
+		g.QR2IP = uint64(msgMatchData.ResvOK.PublicIP) | (uint64(msgMatchData.ResvOK.PublicPort) << 32)
+	}
+
+	sameAddress := hostOnly(g.RemoteAddr) != "" && hostOnly(g.RemoteAddr) == hostOnly(toSession.RemoteAddr)
 
 	ok = true
 	switch cmd {
 	case common.MatchReservation:
-		ok = g.mungeMatchReservation(toSession, &msgMatchData, uint32(toProfileId), sameAddress)
+		ok = g.mungeMatchReservation(toSession, &msgMatchData, uint32(toProfileId), sameAddress, resvDenyMsg)
 
 	case common.MatchResvOK, common.MatchResvDeny, common.MatchResvWait:
 		ok = g.mungeMatchReservationResult(cmd, toSession, &msgMatchData, uint32(toProfileId), sameAddress)
@@ -210,7 +251,22 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 			break
 		}
 
-		qr2.ProcessGPTellAddr(g.User.ProfileId, g.QR2IP, toSession.User.ProfileId, toSession.QR2IP, g.Generation)
+		processGPTellAddrFn(g.User.ProfileId, g.QR2IP, toSession.User.ProfileId, toSession.QR2IP, g.Generation)
+
+	case common.MatchServerCloseClient, common.MatchServerConnBlock:
+		if !isGroupHostFn(g.User.ProfileId, uint32(toProfileId), g.Generation) {
+			logging.Error(g.ModuleName, "Blocked host-only teardown command", aurora.Cyan(common.GetMatchCommandString(cmd)), "from non-host")
+			g.replyError(ErrMessage)
+			ok = false
+		}
+
+	case common.MatchSuspendMatch:
+		if msgMatchData.SuspendMatch == nil || msgMatchData.SuspendMatch.HostProfileID != g.User.ProfileId ||
+			!isGroupHostFn(g.User.ProfileId, uint32(toProfileId), g.Generation) {
+			logging.Error(g.ModuleName, "Blocked unauthorized SUSPEND_MATCH command")
+			g.replyError(ErrMessage)
+			ok = false
+		}
 	}
 
 	if !ok {
@@ -232,9 +288,10 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 	var newMsgStr string
 
 	// Re-encode the new message
+	cmdByte := string([]byte{cmd})
 	switch version {
 	case 3:
-		newMsgStr = "GPCM3vMAT" + string(cmd)
+		newMsgStr = "GPCM3vMAT" + cmdByte
 
 		for i := 0; i < len(newMsg); i += 4 {
 			if i > 0 {
@@ -245,7 +302,7 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 		}
 
 	case 11:
-		newMsgStr = "GPCM11vMAT" + string(cmd)
+		newMsgStr = "GPCM11vMAT" + cmdByte
 
 		for i := 0; i < len(newMsg); i += 4 {
 			if i > 0 {
@@ -256,14 +313,14 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 		}
 
 	case 90:
-		newMsgStr = "GPCM90vMAT" + string(cmd) + common.Base64DwcEncoding.EncodeToString(newMsg)
+		newMsgStr = "GPCM90vMAT" + cmdByte + common.Base64DwcEncoding.EncodeToString(newMsg)
 	}
 
 	// Check if this session is on the destination's RecvStatusFromList
 	for _, friend := range toSession.RecvStatusFromList {
 		if friend == g.User.ProfileId {
 			// The destination has already received a status message from the sender, so we can just send the message
-			sendMessageToSession("1", g.User.ProfileId, toSession, newMsgStr)
+			sendMessageToSessionFn("1", g.User.ProfileId, toSession, newMsgStr)
 			return
 		}
 	}
@@ -287,7 +344,7 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 		},
 	})
 
-	if err := common.SendPacket(ServerName, toSession.ConnIndex, []byte(message)); err != nil {
+	if err := sendPacket(ServerName, toSession.ConnIndex, []byte(message)); err != nil {
 		logging.Error(g.ModuleName, "Failed to send packet:", err)
 	}
 
@@ -296,7 +353,7 @@ func (g *GameSpySession) bestieMessage(command common.GameSpyCommand) {
 
 }
 
-func (g *GameSpySession) mungeMatchReservation(toSession *GameSpySession, msgMatchData *common.MatchCommandData, toProfileId uint32, sameAddress bool) bool {
+func (g *GameSpySession) mungeMatchReservation(toSession *GameSpySession, msgMatchData *common.MatchCommandData, toProfileId uint32, sameAddress bool, resvDenyMsg string) bool {
 	if g.QR2IP == 0 {
 		logging.Error(g.ModuleName, "Missing QR2 IP")
 		g.replyError(ErrMessage)
@@ -304,20 +361,27 @@ func (g *GameSpySession) mungeMatchReservation(toSession *GameSpySession, msgMat
 	}
 
 	if !sameAddress {
-		searchId := qr2.GetSearchID(g.QR2IP, g.User.ProfileId, g.Generation)
+		searchId := getSearchIDFn(g.QR2IP, g.User.ProfileId, g.Generation)
 		msgMatchData.Reservation.PublicIP = uint32(searchId & 0xffffffff)
 		msgMatchData.Reservation.PublicPort = uint16(searchId >> 32)
 		msgMatchData.Reservation.LocalIP = 0
 		msgMatchData.Reservation.LocalPort = 0
 	}
 
-	if !g.User.Restricted && !toSession.User.Restricted {
+	// Check with QR2 if the reservation is allowed (restriction and NAT compatibility).
+	resvError := checkGPReservationAllowedFn(g.QR2IP, g.User.ProfileId, uint32(toProfileId), msgMatchData.Reservation.MatchType, g.Generation)
+	if resvError == "ok" {
 		return true
 	}
 
-	// Check with QR2 if the room is public or private
-	resvError := qr2.CheckGPReservationAllowed(g.QR2IP, g.User.ProfileId, uint32(toProfileId), msgMatchData.Reservation.MatchType, g.Generation)
-	if resvError == "ok" {
+	if resvError == "nat_incompatible" {
+		logging.Notice(g.ModuleName, "RESERVATION: Refused NAT-incompatible friend reservation")
+		sendMessageToSessionBuffer("1", uint32(toProfileId), g, resvDenyMsg)
+		return false
+	}
+
+	if !g.User.Restricted && !toSession.User.Restricted {
+		// Fail open for non-restricted peers if QR2 has no session info yet or is temporarily unavailable.
 		return true
 	}
 
@@ -325,12 +389,12 @@ func (g *GameSpySession) mungeMatchReservation(toSession *GameSpySession, msgMat
 	if resvError == "restricted" || resvError == "restricted_join" {
 		logging.Error(g.ModuleName, "RESERVATION: Restricted user tried to connect to public room")
 
-		// Kick the player(s)
+		// Kick the restricted player(s)
 		if g.User.Restricted {
-			kickPlayer(toSession.User.ProfileId, resvError)
+			kickPlayerFn(g.User.ProfileId, resvError)
 		}
 		if toSession.User.Restricted {
-			kickPlayer(g.User.ProfileId, resvError)
+			kickPlayerFn(toSession.User.ProfileId, resvError)
 		}
 	}
 
@@ -342,7 +406,8 @@ func (g *GameSpySession) mungeMatchReservation(toSession *GameSpySession, msgMat
 func (g *GameSpySession) mungeMatchReservationResult(cmd byte, toSession *GameSpySession, msgMatchData *common.MatchCommandData, toProfileId uint32, sameAddress bool) bool {
 	if toSession.ReservationPID != g.User.ProfileId || toSession.Reservation.Reservation == nil {
 		logging.Error(g.ModuleName, "Destination", aurora.Cyan(toProfileId), "has no reservation with the sender")
-		// Allow the message through anyway to avoid a room deadlock
+		g.replyError(ErrMessage)
+		return false
 	}
 
 	if toSession.Reservation.Version != msgMatchData.Version {
@@ -364,13 +429,15 @@ func (g *GameSpySession) mungeMatchReservationResult(cmd byte, toSession *GameSp
 		return false
 	}
 
-	if !qr2.ProcessGPResvOK(msgMatchData.Version, *toSession.Reservation.Reservation, *msgMatchData.ResvOK, g.QR2IP, g.User.ProfileId, toSession.QR2IP, uint32(toProfileId), g.Generation) {
+	if !processGPResvOKFn(msgMatchData.Version, *toSession.Reservation.Reservation, *msgMatchData.ResvOK, g.QR2IP, g.User.ProfileId, toSession.QR2IP, uint32(toProfileId), g.Generation) {
 		g.replyError(ErrMessage)
 		return false
 	}
 
+	toSession.ReservationPID = 0
+
 	if !sameAddress {
-		searchId := qr2.GetSearchID(g.QR2IP, g.User.ProfileId, g.Generation)
+		searchId := getSearchIDFn(g.QR2IP, g.User.ProfileId, g.Generation)
 		if searchId == 0 {
 			logging.Error(g.ModuleName, "Could not get QR2 search ID for IP", aurora.Cyan(fmt.Sprintf("%016x", g.QR2IP)))
 			g.replyError(ErrMessage)

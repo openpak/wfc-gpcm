@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.2 - 2026-12-15
+
+- Fix inverted kick bug in `mungeMatchReservation` so restricted senders/destinations kick the restricted profile rather than the other player.
+- Require `PublicIP` to match the caller's observed `RemoteAddr` and destination session validity before updating `g.QR2IP` in `bestieMessage`.
+- Drop forged `MatchResvOK` / `MatchResvDeny` / `MatchResvWait` responses when no matching reservation exists instead of forwarding them (and clear `ReservationPID` after `MatchResvOK`).
+- Restrict host-only DWC teardown match commands (`SC_CLOSE_CL`, `SC_CONN_BLOCK`, `SUSPEND_MATCH`) in `bestieMessage` to the verified room host while keeping participant handshakes intact.
+- Enforce NAT incompatibility denials returned by `wfc-qr2` during friend reservations (failing open on unknown/unavailable).
+- Vendors wfc-common v0.9.3.
+
 ## v0.5.0 - 2026-11-05
 
 - WFC_PROXY_LISTEN: a second, loopback-only listener for connections relayed by wfc-front with a PROXY v2 header, so GPCM (and the QR2 login it publishes) sees players' real public addresses (prds#149). The direct port is unchanged. Vendors wfc-common v0.9.0.
